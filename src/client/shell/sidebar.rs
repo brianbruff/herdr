@@ -225,6 +225,14 @@ pub(crate) fn render_sidebar(
             .fg(palette.overlay0)
             .add_modifier(Modifier::BOLD),
     );
+    super::super::agent_counts::AgentCounts::total([snapshot]).render(
+        buffer,
+        workspace_area.x,
+        workspace_area.y,
+        workspace_area.right().saturating_sub(2),
+        true,
+        palette,
+    );
 
     let entries = workspace_entries(snapshot, state.collapsed_groups);
     let body = Rect::new(
@@ -298,6 +306,7 @@ pub(crate) fn render_sidebar(
         .saturating_sub(metrics.offset_from_bottom);
     let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
     let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+    let agent_counts = super::super::agent_counts::counts_by_workspace(snapshot);
     let mut y = body.y;
     for (entry_position, entry) in entries.iter().enumerate().skip(*state.workspace_scroll) {
         let Some(workspace) = snapshot.workspaces.get(entry.index) else {
@@ -326,6 +335,7 @@ pub(crate) fn render_sidebar(
             rect,
             status,
             config.status_indicators,
+            super::super::agent_counts::workspace_counts(snapshot, workspace, &agent_counts),
             entry,
             rows,
             workspace.focused,
@@ -694,6 +704,7 @@ pub(in crate::client::shell) fn render_workspace_rows(
     area: Rect,
     status: crate::api::schema::AgentStatus,
     indicators: crate::config::StatusIndicatorStyle,
+    counts: super::super::agent_counts::AgentCounts,
     entry: &WorkspaceEntry,
     rows: Vec<Vec<crate::ui::ResolvedToken>>,
     focused: bool,
@@ -735,7 +746,9 @@ pub(in crate::client::shell) fn render_workspace_rows(
         }
         let highlighted = focused || dragged;
         let workspace_style = Style::default()
-            .fg(if highlighted {
+            .fg(if counts.waiting > 0 {
+                status_color(crate::api::schema::AgentStatus::Blocked, palette)
+            } else if highlighted {
                 palette.text
             } else {
                 palette.subtext0
@@ -750,6 +763,11 @@ pub(in crate::client::shell) fn render_workspace_rows(
         } else {
             palette.overlay0
         });
+        let mut right = area.right().saturating_sub(2);
+        if row_index == 0 {
+            right = counts.render(buffer, x, y, right, false, palette);
+        }
+        let content_width = right.saturating_sub(x);
         let spans = crate::ui::resolved_token_spans(
             row,
             (
@@ -761,12 +779,9 @@ pub(in crate::client::shell) fn render_workspace_rows(
             secondary_style,
             Style::default().fg(palette.overlay1),
             palette,
-            area.right().saturating_sub(2).saturating_sub(x) as usize,
+            content_width as usize,
         );
-        Paragraph::new(Line::from(spans)).render(
-            Rect::new(x, y, area.right().saturating_sub(2).saturating_sub(x), 1),
-            buffer,
-        );
+        Paragraph::new(Line::from(spans)).render(Rect::new(x, y, content_width, 1), buffer);
     }
 
     let background = if selected {

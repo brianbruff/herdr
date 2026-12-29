@@ -170,6 +170,177 @@ fn grouped_worktrees_render_parent_branch_and_indented_child() {
     ));
 }
 
+fn waiting_agent(pane_id: &str, workspace_id: &str, status: AgentStatus) -> ClientShellAgent {
+    ClientShellAgent {
+        pane_id: pane_id.into(),
+        workspace_id: workspace_id.into(),
+        tab_id: format!("tab_{workspace_id}"),
+        name: None,
+        display_agent: None,
+        agent: Some("claude".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: status,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: false,
+    }
+}
+
+/// A repo with two linked worktrees: `ws_2` has two blocked agents and a done one, `ws_3` has a
+/// working one, and the main checkout has an idle one.
+fn waiting_worktree_snapshot() -> ClientShellSnapshot {
+    let mut snapshot = snapshot();
+    snapshot.workspaces[0].worktree = Some(ClientShellWorktree {
+        key: "repo".into(),
+        label: "repo".into(),
+        is_linked_worktree: false,
+    });
+    for (number, id, branch, status) in [
+        (2, "ws_2", "worktree/waiting", AgentStatus::Blocked),
+        (3, "ws_3", "worktree/busy", AgentStatus::Working),
+    ] {
+        let mut child = snapshot.workspaces[0].clone();
+        child.workspace_id = id.into();
+        child.active_tab_id = format!("tab_{id}");
+        child.number = number;
+        child.branch = Some(branch.into());
+        child.focused = false;
+        child.agent_status = status;
+        child.worktree = Some(ClientShellWorktree {
+            key: "repo".into(),
+            label: "repo".into(),
+            is_linked_worktree: true,
+        });
+        snapshot.workspaces.push(child);
+    }
+    snapshot.agents = vec![
+        waiting_agent("p2a", "ws_2", AgentStatus::Blocked),
+        waiting_agent("p2b", "ws_2", AgentStatus::Blocked),
+        waiting_agent("p2c", "ws_2", AgentStatus::Done),
+        waiting_agent("p3a", "ws_3", AgentStatus::Working),
+        waiting_agent("pane_1", "ws_1", AgentStatus::Idle),
+    ];
+    snapshot
+}
+
+/// Name color and trailing waiting count of a workspace's first sidebar row.
+fn waiting_row(
+    state: &ClientShellState,
+    frame: &FrameData,
+    workspace_id: &str,
+    name: &str,
+) -> (u32, String) {
+    let rect = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == workspace_id)
+        .expect("workspace row")
+        .rect;
+    let first_row = Rect::new(rect.x, rect.y, rect.width, 1);
+    let (x, y) = cell_symbol_position(frame, first_row, name);
+    let index = |x: u16| usize::from(y) * usize::from(frame.width) + usize::from(x);
+    let count = (x + name.len() as u16..rect.right() - 1)
+        .map(|x| frame.cells[index(x)].symbol.as_str())
+        .collect::<String>();
+    (frame.cells[index(x)].fg, count.trim().to_owned())
+}
+
+#[test]
+fn sidebar_counts_waiting_running_and_stopped_agents_per_row() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(waiting_worktree_snapshot()));
+    state.set_pane_surface(surface());
+    let palette = state.config.palette.clone();
+    let color = crate::protocol::color_to_u32;
+
+    let frame = state.compose(106, 30).expect("expanded group");
+    assert_eq!(
+        waiting_row(&state, &frame, "ws_2", "waiting"),
+        (color(palette.red), "2 1".into())
+    );
+    let (busy, busy_counts) = waiting_row(&state, &frame, "ws_3", "busy");
+    assert_ne!(busy, color(palette.red), "a running agent is not waiting");
+    assert_eq!(busy_counts, "1");
+    assert_eq!(
+        waiting_row(&state, &frame, "ws_1", "client-shell"),
+        (color(palette.red), "2 1 2".into()),
+        "the main checkout totals its worktrees"
+    );
+
+    for (workspace_id, expected) in [("ws_2", palette.red), ("ws_3", palette.yellow)] {
+        let rect = state
+            .hits
+            .workspaces
+            .iter()
+            .find(|hit| hit.workspace_id == workspace_id)
+            .expect("workspace row")
+            .rect;
+        let (x, y) = cell_symbol_position(&frame, rect, "●");
+        let dot = &frame.cells[usize::from(y) * usize::from(frame.width) + usize::from(x)];
+        assert_eq!(
+            dot.fg,
+            color(expected),
+            "{workspace_id} dot matches its count"
+        );
+    }
+
+    let header = Rect::new(0, 0, state.hits.workspace_body.width, 1);
+    for (text, expected) in [
+        ("×2", palette.red),
+        ("◐1", palette.yellow),
+        ("○2", palette.overlay1),
+    ] {
+        let (x, y) = cell_symbol_position(&frame, header, text);
+        let cell = &frame.cells[usize::from(y) * usize::from(frame.width) + usize::from(x)];
+        assert_eq!(cell.fg, color(expected), "{text}");
+    }
+
+    state.collapsed_groups.insert("repo".into());
+    let frame = state.compose(106, 30).expect("collapsed group");
+    assert_eq!(
+        waiting_row(&state, &frame, "ws_1", "client-shell"),
+        (color(palette.red), "2 1 2".into())
+    );
+}
+
+#[test]
+fn waiting_count_outlasts_other_counts_when_space_is_short() {
+    let palette = ClientShellConfig::from_config(&Config::default()).palette;
+    let counts = super::agent_counts::AgentCounts {
+        waiting: 2,
+        running: 3,
+        stopped: 4,
+    };
+    let render = |width: u16| {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
+        let content = counts.render(&mut buffer, 0, 0, width, false, &palette);
+        let text = (0..width)
+            .map(|x| buffer[(x, 0)].symbol().to_owned())
+            .collect::<String>();
+        (content, text.trim().to_owned())
+    };
+    assert_eq!(render(14), (8, "2 3 4".into()));
+    assert_eq!(render(12), (8, "2 3".into()));
+    assert_eq!(render(10), (8, "2".into()));
+    assert_eq!(render(9), (9, String::new()));
+}
+
+#[test]
+fn agent_counts_survive_a_truncated_workspace_name() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut snapshot = waiting_worktree_snapshot();
+    snapshot.workspaces[1].branch = Some(format!("worktree/waiting-{}", "x".repeat(80)));
+    state.set_snapshot(Box::new(snapshot));
+    state.set_pane_surface(surface());
+    let frame = state.compose(106, 30).expect("frame");
+    let (_, tail) = waiting_row(&state, &frame, "ws_2", "wai");
+    assert!(tail.ends_with(" 2 1"), "{tail:?}");
+}
+
 #[test]
 fn duplicate_repo_parents_remain_visible_and_focusable_when_collapsed() {
     for linked_child in [false, true] {

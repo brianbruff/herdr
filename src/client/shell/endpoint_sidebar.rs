@@ -263,6 +263,22 @@ pub(super) fn render_expanded(
             .fg(palette.overlay0)
             .add_modifier(Modifier::BOLD),
     );
+    // A disconnected machine's last snapshot is stale, so it does not count toward the totals.
+    super::agent_counts::AgentCounts::total(
+        state
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.status == ClientEndpointStatus::Online)
+            .filter_map(|endpoint| endpoint.snapshot.as_deref()),
+    )
+    .render(
+        buffer,
+        workspace_area.x.saturating_add(2),
+        workspace_area.y,
+        workspace_area.right().saturating_sub(2),
+        true,
+        palette,
+    );
 
     let empty_collapsed_groups = HashSet::new();
 
@@ -397,6 +413,17 @@ pub(super) fn render_expanded(
         .saturating_sub(metrics.offset_from_bottom);
     let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
     let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+    let agent_counts = state
+        .endpoints
+        .iter()
+        .map(|endpoint| {
+            endpoint
+                .snapshot
+                .as_deref()
+                .map(super::agent_counts::counts_by_workspace)
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
     let mut y = body.y;
     for (row_index, row) in rows.iter().enumerate().skip(*state.workspace_scroll) {
         match row {
@@ -433,6 +460,7 @@ pub(super) fn render_expanded(
                     .saturating_add(gaps.get(row_index).copied().unwrap_or(0));
             }
             Row::Workspace { endpoint, entry } => {
+                let agent_counts = &agent_counts[*endpoint];
                 let endpoint = &state.endpoints[*endpoint];
                 let Some(snapshot) = endpoint.snapshot.as_deref() else {
                     continue;
@@ -473,6 +501,7 @@ pub(super) fn render_expanded(
                     nested,
                     status,
                     config.status_indicators,
+                    super::agent_counts::workspace_counts(snapshot, workspace, agent_counts),
                     entry,
                     tokens,
                     endpoint_active && workspace.focused,
